@@ -71,7 +71,9 @@ jobs:
           if [ -f "$CHECKSUMS_FILE" ]; then
             sha256sum --check "$CHECKSUMS_FILE"
           else
-            find . -maxdepth 1 -type f ! -name "$CHECKSUMS_FILE" -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$CHECKSUMS_FILE"
+            tmp_sums="$(mktemp)"
+            find . -maxdepth 1 -type f ! -name "$CHECKSUMS_FILE" -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$tmp_sums"
+            mv "$tmp_sums" "$CHECKSUMS_FILE"
           fi
           cat "$CHECKSUMS_FILE"
 

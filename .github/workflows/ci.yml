@@ -19,6 +19,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install actionlint
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: actionlint@1.7.12
+          fallback: none
+
+      - name: Run actionlint
+        run: actionlint -config-file actionlint.yaml .github/workflows/*.yml
+
       - name: Validate YAML syntax and workflow structure
         run: |
           python3 - <<'PY'

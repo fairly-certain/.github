@@ -34,6 +34,18 @@ on:
         description: "Optional explicit rustup toolchain (blank uses rust-toolchain.toml or default)"
         type: string
         default: ""
+      setup-mold:
+        description: "Optional: install mold linker (2.42.1) for faster Rust/C++ linking"
+        type: boolean
+        default: false
+      setup-mbx:
+        description: "Optional: enable mr-boxington (mbx) Cargo build cache"
+        type: boolean
+        default: false
+      mbx-cache-generation:
+        description: "Optional mr-boxington cache generation key suffix"
+        type: string
+        default: v1
       apt-packages:
         description: "Optional space-separated apt packages to install"
         type: string
@@ -103,6 +115,13 @@ jobs:
           node-version: ${{ inputs.node-version }}
           cache: ${{ inputs.setup-pnpm && 'pnpm' || '' }}
 
+      - name: Install mold linker
+        if: inputs.setup-mold
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold@2.42.1
+          fallback: none
+
       - name: Set up Rust toolchain
         if: inputs.setup-rust && inputs.rust-toolchain != ''
         uses: dtolnay/rust-toolchain@master
@@ -114,8 +133,16 @@ jobs:
         if: inputs.setup-rust && inputs.rust-toolchain == ''
         run: rustc -vV
 
+      - name: Set up mr-boxington (mbx)
+        if: inputs.setup-mbx
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          cache-generation: ${{ inputs.mbx-cache-generation }}
+          working-directory: ${{ inputs.working-directory }}
+          save-on-workflow-dispatch: true
+
       - name: Cache Cargo artifacts
-        if: inputs.setup-rust
+        if: inputs.setup-rust && !inputs.setup-mbx
         uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
