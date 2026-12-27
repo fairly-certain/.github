@@ -1,0 +1,58 @@
+name: Reusable CycloneDX CBOM (Coreload Lite)
+
+on:
+  workflow_call:
+    inputs:
+      product:
+        description: "Product name passed to scripts/generate-cbom.py"
+        type: string
+        required: true
+      output:
+        description: "Output CBOM path (defaults to cbom/<product>-cbom.cdx.json)"
+        type: string
+        default: ""
+      artifact-name:
+        description: "Artifact name (defaults to <product>-cbom-cyclonedx-1.6)"
+        type: string
+        default: ""
+      command:
+        description: "Optional custom CBOM generation command overriding scripts/generate-cbom.py"
+        type: string
+        default: ""
+      retention-days:
+        type: number
+        default: 90
+
+permissions:
+  contents: read
+
+jobs:
+  cbom:
+    name: cbom (${{ inputs.product }})
+    runs-on: coreload-lite-4vcpu-8gb
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Generate and validate CycloneDX 1.6 CBOM + SBOM
+        env:
+          PRODUCT: ${{ inputs.product }}
+          OUT_PATH: ${{ inputs.output || format('cbom/{0}-cbom.cdx.json', inputs.product) }}
+          CUSTOM_CMD: ${{ inputs.command }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CUSTOM_CMD" ]; then
+            bash -euo pipefail -c "$CUSTOM_CMD"
+          else
+            python3 scripts/generate-cbom.py --root . --product "$PRODUCT" --output "$OUT_PATH"
+          fi
+
+      - name: Upload CycloneDX 1.6 CBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-name || format('{0}-cbom-cyclonedx-1.6', inputs.product) }}
+          path: ${{ inputs.output || format('cbom/{0}-cbom.cdx.json', inputs.product) }}
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

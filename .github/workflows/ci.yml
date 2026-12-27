@@ -1,0 +1,34 @@
+name: Validate Shared Workflows (Avrea)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate (avrea)
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate YAML syntax and workflow structure
+        run: |
+          python3 - <<'PY'
+          import pathlib, yaml
+
+          root = pathlib.Path(".")
+          files = list(root.glob(".github/workflows/*.yml")) + list(root.glob(".github/actions/*/action.yml")) + [root / "actionlint.yaml"]
+          assert files, "no YAML files found"
+          for f in sorted(files):
+              data = yaml.safe_load(f.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{f} did not parse as mapping"
+              print(f"OK {f}")
+          PY

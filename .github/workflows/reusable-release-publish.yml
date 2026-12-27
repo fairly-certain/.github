@@ -1,0 +1,107 @@
+name: Reusable Release Publish (Avrea)
+
+on:
+  workflow_call:
+    inputs:
+      artifact-pattern:
+        description: "Artifact download pattern (e.g. dist-*)"
+        type: string
+        default: dist-*
+      dist-dir:
+        type: string
+        default: dist
+      tag:
+        description: "Release tag to publish (defaults to github.ref_name)"
+        type: string
+        default: ""
+      title:
+        description: "Release title"
+        type: string
+        default: ""
+      prerelease:
+        type: boolean
+        default: false
+      attest-provenance:
+        description: "Generate GitHub SLSA build provenance attestations"
+        type: boolean
+        default: true
+      prepare-command:
+        description: "Optional command run after downloading artifacts and before SHA256 verification/upload"
+        type: string
+        default: ""
+      checksums-file:
+        description: "Checksum filename inside dist-dir"
+        type: string
+        default: SHA256SUMS.txt
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  publish:
+    name: publish release (avrea)
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: ${{ inputs.dist-dir }}
+          merge-multiple: true
+
+      - name: Prepare release metadata and checksums
+        if: inputs.prepare-command != ''
+        env:
+          DIST_DIR: ${{ inputs.dist-dir }}
+        run: ${{ inputs.prepare-command }}
+
+      - name: Generate or verify checksums
+        env:
+          DIST_DIR: ${{ inputs.dist-dir }}
+          CHECKSUMS_FILE: ${{ inputs.checksums-file }}
+        run: |
+          set -euo pipefail
+          cd "$DIST_DIR"
+          if [ -f "$CHECKSUMS_FILE" ]; then
+            sha256sum --check "$CHECKSUMS_FILE"
+          else
+            find . -maxdepth 1 -type f ! -name "$CHECKSUMS_FILE" -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$CHECKSUMS_FILE"
+          fi
+          cat "$CHECKSUMS_FILE"
+
+      - name: Attest build provenance
+        if: inputs.attest-provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "${{ inputs.dist-dir }}/*"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DIST_DIR: ${{ inputs.dist-dir }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TITLE: ${{ inputs.title || inputs.tag || github.ref_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(find "$DIST_DIR" -maxdepth 1 -type f | LC_ALL=C sort)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in ${DIST_DIR}" >&2
+            exit 1
+          fi
+          create_args=(--repo "$REPO" --title "$TITLE" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            create_args+=(--prerelease)
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber --repo "$REPO"
+          else
+            gh release create "$TAG" "${create_args[@]}" "${assets[@]}"
+          fi

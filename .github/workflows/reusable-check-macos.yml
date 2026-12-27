@@ -1,0 +1,106 @@
+name: Reusable macOS 26 Check (Groundbox)
+
+on:
+  workflow_call:
+    inputs:
+      size:
+        description: "Runner tier: small (groundbox-macos-6vcpu, $0.025/m) or large (groundbox-macos 12vcpu, $0.05/m)"
+        type: string
+        default: small
+      timeout-minutes:
+        type: number
+        default: 25
+      python-version:
+        type: string
+        default: ""
+      setup-rust:
+        type: boolean
+        default: false
+      rust-toolchain:
+        type: string
+        default: ""
+      brew-packages:
+        description: "Optional space-separated Homebrew formulae"
+        type: string
+        default: ""
+      blood-version:
+        description: "Optional Blood compiler release tag (e.g. v0.0.25)"
+        type: string
+        default: ""
+      install-command:
+        type: string
+        default: ""
+      command:
+        type: string
+        default: make check
+      working-directory:
+        type: string
+        default: .
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check (macos-26)
+    runs-on: ${{ inputs.size == 'large' && 'groundbox-macos' || 'groundbox-macos-6vcpu' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: inputs.python-version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install Homebrew packages
+        if: inputs.brew-packages != ''
+        env:
+          BREW_PACKAGES: ${{ inputs.brew-packages }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          brew install $BREW_PACKAGES
+
+      - name: Install Blood compiler
+        if: inputs.blood-version != ''
+        env:
+          BLOOD_VERSION: ${{ inputs.blood-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Set up Rust toolchain
+        if: inputs.setup-rust && inputs.rust-toolchain != ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+          components: rustfmt, clippy
+
+      - name: Verify Rust toolchain
+        if: inputs.setup-rust && inputs.rust-toolchain == ''
+        run: rustc -vV
+
+      - name: Cache Cargo artifacts
+        if: inputs.setup-rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        if: inputs.install-command != ''
+        run: ${{ inputs.install-command }}
+
+      - name: Run check
+        run: ${{ inputs.command }}

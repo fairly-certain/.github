@@ -1,0 +1,111 @@
+name: Reusable Blood Check (Coreload + Groundbox)
+
+on:
+  workflow_call:
+    inputs:
+      blood-version:
+        type: string
+        default: v0.0.25
+      linux-apt-packages:
+        type: string
+        default: ""
+      linux-pre-command:
+        type: string
+        default: ""
+      linux-command:
+        type: string
+        default: make check
+      macos-brew-packages:
+        type: string
+        default: ""
+      macos-size:
+        type: string
+        default: small
+      macos-command:
+        type: string
+        default: make check
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (Blood ${{ inputs.blood-version }})
+    runs-on: coreload-fast-4core-4thread-16gb
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Blood ${{ inputs.blood-version }}
+        env:
+          BLOOD_VERSION: ${{ inputs.blood-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Linux dependencies
+        if: inputs.linux-apt-packages != ''
+        env:
+          APT_PACKAGES: ${{ inputs.linux-apt-packages }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+
+      - name: Linux pre-step
+        if: inputs.linux-pre-command != ''
+        run: ${{ inputs.linux-pre-command }}
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Run Linux check
+        run: ${{ inputs.linux-command }}
+
+  macos:
+    name: macOS 26 (Blood ${{ inputs.blood-version }})
+    runs-on: ${{ inputs.macos-size == 'large' && 'groundbox-macos' || 'groundbox-macos-6vcpu' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Blood ${{ inputs.blood-version }}
+        env:
+          BLOOD_VERSION: ${{ inputs.blood-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install macOS dependencies
+        if: inputs.macos-brew-packages != ''
+        env:
+          BREW_PACKAGES: ${{ inputs.macos-brew-packages }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          brew install $BREW_PACKAGES
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Run macOS check
+        run: ${{ inputs.macos-command }}

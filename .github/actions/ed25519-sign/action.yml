@@ -1,0 +1,58 @@
+name: Ed25519 Sign Release Artifact
+description: "Produce and verify a raw 64-byte OpenSSL 3 Ed25519 signature over '<domain>\\n<sha256>\\n'."
+
+inputs:
+  artifact-path:
+    description: "Path to release archive to sign"
+    required: true
+  domain:
+    description: "Signature domain prefix (e.g. fairlycertain.io-fabric.artifact.v1)"
+    required: true
+  private-key-pem:
+    description: "Ed25519 private key in PEM format"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Sign artifact with Ed25519
+      shell: bash
+      env:
+        ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        SIGN_DOMAIN: ${{ inputs.domain }}
+        PRIVATE_KEY_PEM: ${{ inputs.private-key-pem }}
+      run: |
+        set -euo pipefail
+        if [ -z "${PRIVATE_KEY_PEM:-}" ]; then
+          echo "::error::private-key-pem is required; refusing unsigned release artifact." >&2
+          exit 1
+        fi
+        if [ "${RUNNER_OS:-}" = "macOS" ]; then
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+        else
+          OPENSSL_BIN="$(command -v openssl)"
+        fi
+        openssl_ver="$("$OPENSSL_BIN" version)"
+        if [[ ! "$openssl_ver" =~ ^OpenSSL\ 3\. ]]; then
+          echo "::error::Expected OpenSSL 3+, got: ${openssl_ver}" >&2
+          exit 1
+        fi
+        umask 077
+        key_dir="$(mktemp -d)"
+        trap 'rm -rf -- "$key_dir"' EXIT
+        printf '%s\n' "$PRIVATE_KEY_PEM" > "$key_dir/key.pem"
+        unset PRIVATE_KEY_PEM
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha="$(sha256sum "$ARTIFACT_PATH" | awk '{print $1}')"
+        else
+          sha="$(shasum -a 256 "$ARTIFACT_PATH" | awk '{print $1}')"
+        fi
+        printf '%s\n%s\n' "$SIGN_DOMAIN" "$sha" > "$key_dir/msg"
+        "$OPENSSL_BIN" pkeyutl -sign -inkey "$key_dir/key.pem" -rawin -in "$key_dir/msg" -out "${ARTIFACT_PATH}.sig"
+        "$OPENSSL_BIN" pkey -in "$key_dir/key.pem" -pubout -out "$key_dir/pub.pem"
+        "$OPENSSL_BIN" pkeyutl -verify -pubin -inkey "$key_dir/pub.pem" -rawin -in "$key_dir/msg" -sigfile "${ARTIFACT_PATH}.sig" >/dev/null
+        if [ "$(wc -c < "${ARTIFACT_PATH}.sig" | tr -d ' ')" != "64" ]; then
+          echo "::error::unexpected signature length for ${ARTIFACT_PATH}.sig" >&2
+          exit 1
+        fi
+        echo "signed ${ARTIFACT_PATH} (${sha})"

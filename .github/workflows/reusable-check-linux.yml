@@ -1,0 +1,126 @@
+name: Reusable Linux Check (Coreload)
+
+on:
+  workflow_call:
+    inputs:
+      size:
+        description: "Runner tier: lite (1c/4t $0.001/m), medium (2c/4t $0.002/m), fast (4c/4t $0.004/m)"
+        type: string
+        default: lite
+      timeout-minutes:
+        type: number
+        default: 15
+      python-version:
+        description: "Optional Python version to install (e.g. 3.13)"
+        type: string
+        default: ""
+      setup-uv:
+        type: boolean
+        default: false
+      setup-bun:
+        type: boolean
+        default: false
+      node-version:
+        description: "Optional Node.js version to install (e.g. 26)"
+        type: string
+        default: ""
+      setup-pnpm:
+        type: boolean
+        default: false
+      setup-rust:
+        type: boolean
+        default: false
+      rust-toolchain:
+        description: "Optional explicit rustup toolchain (blank uses rust-toolchain.toml or default)"
+        type: string
+        default: ""
+      apt-packages:
+        description: "Optional space-separated apt packages to install"
+        type: string
+        default: ""
+      install-command:
+        description: "Optional dependency install command run before check command"
+        type: string
+        default: ""
+      command:
+        description: "Verification command to run"
+        type: string
+        default: make check
+      working-directory:
+        type: string
+        default: .
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check (linux)
+    runs-on: ${{ inputs.size == 'fast' && 'coreload-fast-4core-4thread-16gb' || (inputs.size == 'medium' && 'coreload-fast-2core-4thread-8gb' || 'coreload-lite-4vcpu-8gb') }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install apt packages
+        if: inputs.apt-packages != ''
+        env:
+          APT_PACKAGES: ${{ inputs.apt-packages }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+
+      - name: Set up Python
+        if: inputs.python-version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Set up uv
+        if: inputs.setup-uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Bun
+        if: inputs.setup-bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Set up pnpm
+        if: inputs.setup-pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        if: inputs.node-version != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.setup-pnpm && 'pnpm' || '' }}
+
+      - name: Set up Rust toolchain
+        if: inputs.setup-rust && inputs.rust-toolchain != ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+          components: rustfmt, clippy
+
+      - name: Verify Rust toolchain
+        if: inputs.setup-rust && inputs.rust-toolchain == ''
+        run: rustc -vV
+
+      - name: Cache Cargo artifacts
+        if: inputs.setup-rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        if: inputs.install-command != ''
+        run: ${{ inputs.install-command }}
+
+      - name: Run check
+        run: ${{ inputs.command }}
