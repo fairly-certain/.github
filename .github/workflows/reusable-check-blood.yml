@@ -4,24 +4,35 @@ on:
   workflow_call:
     inputs:
       blood-version:
+        description: "Canonical immutable Blood compiler release tag (vX.Y.Z or vX.Y.Z-prerelease, e.g. v0.0.25)"
         type: string
         default: v0.0.25
+      cache-blood:
+        description: "Cache Blood toolchain, allowlisted Blood cache paths (objs, v1/pkgs, k2-std, toolchain, BLOOD_DB; excludes plan.key), and macOS Homebrew downloads (set false on public repos that reference private Blood modules)"
+        type: boolean
+        default: true
       linux-apt-packages:
+        description: "Optional space-separated apt packages to install"
         type: string
         default: ""
       linux-pre-command:
+        description: "Optional command run on Linux before fetching Blood packages and running the check"
         type: string
         default: ""
       linux-command:
+        description: "Verification command to run on Linux"
         type: string
         default: make check
       macos-brew-packages:
+        description: "Optional space-separated Homebrew formulae to install"
         type: string
         default: ""
       macos-size:
+        description: "Groundbox macOS runner tier: small (6vcpu) or large (12vcpu)"
         type: string
         default: small
       macos-command:
+        description: "Verification command to run on macOS"
         type: string
         default: make check
 
@@ -34,40 +45,155 @@ jobs:
     runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
+      - name: Validate Blood version
+        env:
+          BLOOD_VERSION: ${{ inputs.blood-version }}
+        run: |
+          set -euo pipefail
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ! "$BLOOD_VERSION" =~ $re ]] || [[ "$BLOOD_VERSION" == *$'\n'* ]]; then
+            echo "::error::blood-version must be a canonical release tag matching vX.Y.Z (got: ${BLOOD_VERSION})" >&2
+            exit 1
+          fi
+
       - name: Restore Blood toolchain cache
-        id: blood-toolchain-cache
-        uses: actions/cache@v4
+        if: inputs.cache-blood
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}
+          path: ~/.blood/toolchains/${{ inputs.blood-version }}
+          key: blood-toolchain-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}
 
       - name: Install Blood ${{ inputs.blood-version }}
         env:
           BLOOD_VERSION: ${{ inputs.blood-version }}
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.blood/toolchains/${BLOOD_VERSION}/blood" ]; then
-            mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
-            curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
-              | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
-            ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
-            ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          is_install_complete() {
+            local dir="$1"
+            [ -d "$dir" ] && [ ! -L "$dir" ] &&
+              [ -f "$dir/blood" ] && [ ! -L "$dir/blood" ] && [ -x "$dir/blood" ] &&
+              [ -d "$dir/std-store" ] && [ ! -L "$dir/std-store" ] &&
+              [ -f "$dir/std-store/sysroot.k2" ] && [ ! -L "$dir/std-store/sysroot.k2" ] && [ -s "$dir/std-store/sysroot.k2" ]
+          }
+          parse_expected_sha256() {
+            local sums_file="$1" want_name="$2" found="" line digest sep name lower
+            local hex_re='^[0-9a-fA-F]{64}$'
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              [ -z "$line" ] && continue
+              digest="${line:0:64}"
+              sep="${line:64:2}"
+              name="${line:66}"
+              if [[ ! "$digest" =~ $hex_re ]] || { [ "$sep" != "  " ] && [ "$sep" != " *" ]; } || [ -z "$name" ]; then
+                echo "::error::Malformed SHA256SUMS.txt entry" >&2
+                return 1
+              fi
+              name="${name#./}"
+              [ "$name" = "$want_name" ] || continue
+              lower="$(printf '%s' "$digest" | LC_ALL=C tr 'A-F' 'a-f')"
+              if [ -z "$found" ]; then
+                found="$lower"
+              elif [ "$found" != "$lower" ]; then
+                echo "::error::Conflicting SHA-256 entries for ${want_name} in SHA256SUMS.txt" >&2
+                return 1
+              fi
+            done < "$sums_file"
+            if [ -z "$found" ]; then
+              echo "::error::SHA256SUMS.txt has no entry for ${want_name}" >&2
+              return 1
+            fi
+            printf '%s\n' "$found"
+          }
+
+          toolchain_root="$HOME/.blood/toolchains"
+          toolchain_dir="${toolchain_root}/${BLOOD_VERSION}"
+          mkdir -p "$toolchain_root" "$HOME/.blood/bin"
+
+          if ! is_install_complete "$toolchain_dir"; then
+            tmp_dir="$(mktemp -d)"
+            stage_dir="$(mktemp -d "${toolchain_root}/.stage.XXXXXX")"
+            cleanup() {
+              rm -rf "$tmp_dir"
+              if [ -n "${stage_dir:-}" ] && [ -e "$stage_dir" ]; then
+                chmod -R u+w "$stage_dir" 2>/dev/null || true
+                rm -rf "$stage_dir"
+              fi
+            }
+            trap cleanup EXIT
+
+            archive_name="blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz"
+            release_base="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+              "${release_base}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+              "${release_base}/${archive_name}" -o "${tmp_dir}/${archive_name}"
+
+            expected_sha="$(parse_expected_sha256 "${tmp_dir}/SHA256SUMS.txt" "$archive_name")"
+            actual_sha="$(sha256sum "${tmp_dir}/${archive_name}" | awk '{print tolower($1)}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "::error::SHA-256 mismatch for ${archive_name}: expected ${expected_sha}, got ${actual_sha}" >&2
+              exit 1
+            fi
+
+            tar -xzf "${tmp_dir}/${archive_name}" -C "$stage_dir"
+            if ! is_install_complete "$stage_dir"; then
+              echo "::error::Extracted Blood archive is incomplete (missing blood or std-store/sysroot.k2)" >&2
+              exit 1
+            fi
+
+            if [ -e "$toolchain_dir" ] || [ -L "$toolchain_dir" ]; then
+              chmod -R u+w "$toolchain_dir" 2>/dev/null || true
+              rm -rf "$toolchain_dir"
+            fi
+            mv "$stage_dir" "$toolchain_dir"
+            stage_dir=""
+          fi
+
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          if [ -f "$toolchain_dir/blood-dev" ] && [ ! -L "$toolchain_dir/blood-dev" ] && [ -x "$toolchain_dir/blood-dev" ]; then
             ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          elif [ -L "$HOME/.blood/bin/blood-dev" ]; then
+            rm -f "$HOME/.blood/bin/blood-dev"
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
+      # Cache ONLY explicit reusable Blood directories and the external CI store
+      # (BLOOD_DB) so ~/.cache/blood/plan.key (mode-0600 MAC secret) is never archived.
+      # Public repos that fetch private Blood modules must pass `cache-blood: false`
+      # because base-branch Actions caches are readable by PRs.
       - name: Restore Blood build and package cache
-        uses: actions/cache@v4
+        if: inputs.cache-blood
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.cache/blood
-          key: blood-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-${{ hashFiles('**/package.lock', '**/workspace.blood', '**/blood.lock', '**/Blood.toml') }}
+          path: |
+            ~/.cache/blood/objs
+            ~/.cache/blood/v1/pkgs
+            ~/.cache/blood/k2-std
+            ~/.cache/blood/toolchain
+            ~/.cache/blood-ci-db
+          key: blood-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-${{ hashFiles('**/package.lock') }}-${{ github.sha }}
           restore-keys: |
-            blood-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-
+            blood-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-${{ hashFiles('**/package.lock') }}-
+            blood-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-
+
+      - name: Configure Blood CI cache
+        if: inputs.cache-blood
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/blood" "$HOME/.cache/blood/v1" "$HOME/.cache/blood-ci-db"
+          chmod 0700 "$HOME/.cache/blood" "$HOME/.cache/blood/v1" "$HOME/.cache/blood-ci-db"
+          for sub in objs v1/pkgs k2-std toolchain; do
+            if [ -d "$HOME/.cache/blood/$sub" ]; then
+              chmod go-w "$HOME/.cache/blood/$sub"
+            fi
+          done
+          echo "BLOOD_DB=$HOME/.cache/blood-ci-db" >> "$GITHUB_ENV"
 
       - name: Install Linux dependencies
         if: inputs.linux-apt-packages != ''
@@ -75,59 +201,235 @@ jobs:
           APT_PACKAGES: ${{ inputs.linux-apt-packages }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          # shellcheck disable=SC2086
-          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+          set -f
+          pkgs=()
+          IFS=$' \t\n' read -r -d '' -a pkgs < <(printf '%s\0' "$APT_PACKAGES")
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
 
       - name: Linux pre-step
         if: inputs.linux-pre-command != ''
-        run: ${{ inputs.linux-pre-command }}
+        env:
+          LINUX_PRE_COMMAND: ${{ inputs.linux-pre-command }}
+        run: |
+          set -euo pipefail
+          bash -eo pipefail -c "$LINUX_PRE_COMMAND"
 
       - name: Fetch locked Blood packages
         run: blood pkg fetch
 
       - name: Run Linux check
-        run: ${{ inputs.linux-command }}
+        env:
+          LINUX_COMMAND: ${{ inputs.linux-command }}
+        run: |
+          set -euo pipefail
+          bash -eo pipefail -c "$LINUX_COMMAND"
+
+      - name: Prune Blood cache
+        if: inputs.cache-blood
+        run: |
+          set -euo pipefail
+          blood cache prune --max-gb 4
+          ci_db="$HOME/.cache/blood-ci-db"
+          if [ -d "$ci_db" ] && [ ! -L "$ci_db" ]; then
+            db_kb="$(du -sk "$ci_db" | awk '{print $1}')"
+            if [ "$db_kb" -gt 2097152 ]; then
+              echo "::notice::Resetting oversized CI BLOOD_DB (${db_kb} KiB > 2 GiB) before cache save"
+              rm -rf -- "$ci_db"
+              mkdir -p -- "$ci_db"
+              chmod 0700 -- "$ci_db"
+            fi
+          fi
 
   macos:
     name: macOS 26 (Blood ${{ inputs.blood-version }})
     runs-on: ${{ inputs.macos-size == 'large' && 'groundbox-macos' || 'groundbox-macos-6vcpu' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
+      - name: Validate Blood version
+        env:
+          BLOOD_VERSION: ${{ inputs.blood-version }}
+        run: |
+          set -euo pipefail
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ! "$BLOOD_VERSION" =~ $re ]] || [[ "$BLOOD_VERSION" == *$'\n'* ]]; then
+            echo "::error::blood-version must be a canonical release tag matching vX.Y.Z (got: ${BLOOD_VERSION})" >&2
+            exit 1
+          fi
+
       - name: Restore Blood toolchain cache
-        id: blood-toolchain-cache
-        uses: actions/cache@v4
+        if: inputs.cache-blood
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}
+          path: ~/.blood/toolchains/${{ inputs.blood-version }}
+          key: blood-toolchain-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}
 
       - name: Install Blood ${{ inputs.blood-version }}
         env:
           BLOOD_VERSION: ${{ inputs.blood-version }}
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.blood/toolchains/${BLOOD_VERSION}/blood" ]; then
-            mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
-            curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
-              | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
-            ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
-            ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          is_install_complete() {
+            local dir="$1"
+            [ -d "$dir" ] && [ ! -L "$dir" ] &&
+              [ -f "$dir/blood" ] && [ ! -L "$dir/blood" ] && [ -x "$dir/blood" ] &&
+              [ -d "$dir/std-store" ] && [ ! -L "$dir/std-store" ] &&
+              [ -f "$dir/std-store/sysroot.k2" ] && [ ! -L "$dir/std-store/sysroot.k2" ] && [ -s "$dir/std-store/sysroot.k2" ]
+          }
+          parse_expected_sha256() {
+            local sums_file="$1" want_name="$2" found="" line digest sep name lower
+            local hex_re='^[0-9a-fA-F]{64}$'
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              [ -z "$line" ] && continue
+              digest="${line:0:64}"
+              sep="${line:64:2}"
+              name="${line:66}"
+              if [[ ! "$digest" =~ $hex_re ]] || { [ "$sep" != "  " ] && [ "$sep" != " *" ]; } || [ -z "$name" ]; then
+                echo "::error::Malformed SHA256SUMS.txt entry" >&2
+                return 1
+              fi
+              name="${name#./}"
+              [ "$name" = "$want_name" ] || continue
+              lower="$(printf '%s' "$digest" | LC_ALL=C tr 'A-F' 'a-f')"
+              if [ -z "$found" ]; then
+                found="$lower"
+              elif [ "$found" != "$lower" ]; then
+                echo "::error::Conflicting SHA-256 entries for ${want_name} in SHA256SUMS.txt" >&2
+                return 1
+              fi
+            done < "$sums_file"
+            if [ -z "$found" ]; then
+              echo "::error::SHA256SUMS.txt has no entry for ${want_name}" >&2
+              return 1
+            fi
+            printf '%s\n' "$found"
+          }
+
+          toolchain_root="$HOME/.blood/toolchains"
+          toolchain_dir="${toolchain_root}/${BLOOD_VERSION}"
+          mkdir -p "$toolchain_root" "$HOME/.blood/bin"
+
+          if ! is_install_complete "$toolchain_dir"; then
+            tmp_dir="$(mktemp -d)"
+            stage_dir="$(mktemp -d "${toolchain_root}/.stage.XXXXXX")"
+            cleanup() {
+              rm -rf "$tmp_dir"
+              if [ -n "${stage_dir:-}" ] && [ -e "$stage_dir" ]; then
+                chmod -R u+w "$stage_dir" 2>/dev/null || true
+                rm -rf "$stage_dir"
+              fi
+            }
+            trap cleanup EXIT
+
+            archive_name="blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz"
+            release_base="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+              "${release_base}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+              "${release_base}/${archive_name}" -o "${tmp_dir}/${archive_name}"
+
+            expected_sha="$(parse_expected_sha256 "${tmp_dir}/SHA256SUMS.txt" "$archive_name")"
+            actual_sha="$(shasum -a 256 "${tmp_dir}/${archive_name}" | awk '{print tolower($1)}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "::error::SHA-256 mismatch for ${archive_name}: expected ${expected_sha}, got ${actual_sha}" >&2
+              exit 1
+            fi
+
+            tar -xzf "${tmp_dir}/${archive_name}" -C "$stage_dir"
+            if ! is_install_complete "$stage_dir"; then
+              echo "::error::Extracted Blood archive is incomplete (missing blood or std-store/sysroot.k2)" >&2
+              exit 1
+            fi
+
+            if [ -e "$toolchain_dir" ] || [ -L "$toolchain_dir" ]; then
+              chmod -R u+w "$toolchain_dir" 2>/dev/null || true
+              rm -rf "$toolchain_dir"
+            fi
+            mv "$stage_dir" "$toolchain_dir"
+            stage_dir=""
+          fi
+
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          if [ -f "$toolchain_dir/blood-dev" ] && [ ! -L "$toolchain_dir/blood-dev" ] && [ -x "$toolchain_dir/blood-dev" ]; then
             ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          elif [ -L "$HOME/.blood/bin/blood-dev" ]; then
+            rm -f "$HOME/.blood/bin/blood-dev"
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
+      # Cache ONLY explicit reusable Blood directories and the external CI store
+      # (BLOOD_DB) so ~/.cache/blood/plan.key (mode-0600 MAC secret) is never archived.
+      # Public repos that fetch private Blood modules must pass `cache-blood: false`
+      # because base-branch Actions caches are readable by PRs.
       - name: Restore Blood build and package cache
-        uses: actions/cache@v4
+        if: inputs.cache-blood
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.cache/blood
-          key: blood-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-${{ hashFiles('**/package.lock', '**/workspace.blood', '**/blood.lock', '**/Blood.toml') }}
+          path: |
+            ~/.cache/blood/objs
+            ~/.cache/blood/v1/pkgs
+            ~/.cache/blood/k2-std
+            ~/.cache/blood/toolchain
+            ~/.cache/blood-ci-db
+          key: blood-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-${{ hashFiles('**/package.lock') }}-${{ github.sha }}
           restore-keys: |
-            blood-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-
+            blood-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-${{ hashFiles('**/package.lock') }}-
+            blood-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.blood-version }}-
+
+      - name: Configure Blood CI cache
+        if: inputs.cache-blood
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/blood" "$HOME/.cache/blood/v1" "$HOME/.cache/blood-ci-db"
+          chmod 0700 "$HOME/.cache/blood" "$HOME/.cache/blood/v1" "$HOME/.cache/blood-ci-db"
+          for sub in objs v1/pkgs k2-std toolchain; do
+            if [ -d "$HOME/.cache/blood/$sub" ]; then
+              chmod go-w "$HOME/.cache/blood/$sub"
+            fi
+          done
+          echo "BLOOD_DB=$HOME/.cache/blood-ci-db" >> "$GITHUB_ENV"
+
+      - name: Prepare macOS Homebrew cache metadata
+        id: macos_meta
+        if: inputs.cache-blood && inputs.macos-brew-packages != ''
+        env:
+          BREW_PACKAGES: ${{ inputs.macos-brew-packages }}
+        run: |
+          set -euo pipefail
+          set -f
+          pkgs=()
+          IFS=$' \t\n' read -r -d '' -a pkgs < <(printf '%s\0' "$BREW_PACKAGES")
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "has_packages=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          major="$(sw_vers -productVersion | cut -d. -f1)"
+          bucket="$(date -u +%Y-W%V)"
+          packages_hash="$(printf '%s\n' "${pkgs[@]}" | LC_ALL=C sort -u | shasum -a 256 | awk '{print substr($1, 1, 16)}')"
+          {
+            echo "has_packages=true"
+            echo "major=${major}"
+            echo "bucket=${bucket}"
+            echo "packages_hash=${packages_hash}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Homebrew download cache
+        if: inputs.cache-blood && steps.macos_meta.outputs.has_packages == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-downloads-v2-${{ runner.os }}-${{ runner.arch }}-macos${{ steps.macos_meta.outputs.major }}-${{ steps.macos_meta.outputs.bucket }}-${{ steps.macos_meta.outputs.packages_hash }}
+          restore-keys: |
+            brew-downloads-v2-${{ runner.os }}-${{ runner.arch }}-macos${{ steps.macos_meta.outputs.major }}-
 
       - name: Install macOS dependencies
         if: inputs.macos-brew-packages != ''
@@ -135,10 +437,35 @@ jobs:
           BREW_PACKAGES: ${{ inputs.macos-brew-packages }}
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install $BREW_PACKAGES
+          set -f
+          pkgs=()
+          IFS=$' \t\n' read -r -d '' -a pkgs < <(printf '%s\0' "$BREW_PACKAGES")
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${pkgs[@]}"
+          fi
 
       - name: Fetch locked Blood packages
         run: blood pkg fetch
 
       - name: Run macOS check
-        run: ${{ inputs.macos-command }}
+        env:
+          MACOS_COMMAND: ${{ inputs.macos-command }}
+        run: |
+          set -euo pipefail
+          bash -eo pipefail -c "$MACOS_COMMAND"
+
+      - name: Prune Blood cache
+        if: inputs.cache-blood
+        run: |
+          set -euo pipefail
+          blood cache prune --max-gb 4
+          ci_db="$HOME/.cache/blood-ci-db"
+          if [ -d "$ci_db" ] && [ ! -L "$ci_db" ]; then
+            db_kb="$(du -sk "$ci_db" | awk '{print $1}')"
+            if [ "$db_kb" -gt 2097152 ]; then
+              echo "::notice::Resetting oversized CI BLOOD_DB (${db_kb} KiB > 2 GiB) before cache save"
+              rm -rf -- "$ci_db"
+              mkdir -p -- "$ci_db"
+              chmod 0700 -- "$ci_db"
+            fi
+          fi

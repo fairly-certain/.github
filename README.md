@@ -14,7 +14,7 @@ Shared reusable workflows, composite signing actions, and runner policy for the 
 
 - `.github/workflows/reusable-check-linux.yml`: Coreload Linux x64 check runner supporting Python, uv, Bun, Node/pnpm, Rust, and apt packages.
 - `.github/workflows/reusable-check-macos.yml`: Groundbox macOS 26 check runner supporting Swift/Xcode, Python, Rust, Homebrew, and Blood.
-- `.github/workflows/reusable-check-blood.yml`: Paired Coreload Linux x64 + Groundbox macOS 26 workflow for Blood projects.
+- `.github/workflows/reusable-check-blood.yml`: Paired Coreload Linux x64 + Groundbox macOS 26 workflow for Blood projects. Requires a canonical `vX.Y.Z` (or `vX.Y.Z-prerelease`) `blood-version` verified against `SHA256SUMS.txt`. By default (`cache-blood: true`), caches the pinned Blood toolchain (`~/.blood/toolchains/<version>`), explicit reusable Blood cache paths (`~/.cache/blood/objs`, `~/.cache/blood/v1/pkgs`, `~/.cache/blood/k2-std`, `~/.cache/blood/toolchain`, and external `BLOOD_DB` at `~/.cache/blood-ci-db`, excluding `~/.cache/blood/plan.key`), and OS-major/weekly-bucketed macOS Homebrew bottle downloads (`~/Library/Caches/Homebrew/downloads`). Set `cache-blood: false` on any public repository that fetches private Blood modules, handles secrets, or can emit sensitive test output (since `BLOOD_DB` may retain test failure output).
 - `.github/workflows/reusable-cbom.yml`: Coreload Lite CycloneDX 1.6 CBOM generation and artifact upload.
 - `.github/workflows/reusable-release-publish.yml`: Avrea-hosted checksum/signature verification and atomic GitHub Release publisher.
 
