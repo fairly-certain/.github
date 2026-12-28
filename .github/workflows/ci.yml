@@ -20,10 +20,17 @@ jobs:
           persist-credentials: false
 
       - name: Install actionlint
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
-        with:
-          tool: actionlint@1.7.12
-          fallback: none
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          url="https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          expected="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 "$url" -o "$tmp/actionlint.tar.gz"
+          echo "${expected}  ${tmp}/actionlint.tar.gz" | sha256sum --check -
+          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+          sudo install -m 0755 "$tmp/actionlint" /usr/local/bin/actionlint
+          actionlint --version
 
       - name: Run actionlint
         run: actionlint -config-file actionlint.yaml .github/workflows/*.yml
